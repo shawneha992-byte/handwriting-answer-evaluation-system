@@ -76,14 +76,18 @@ def grade_preview(exam_id: int, body: PreviewIn, db: Session = Depends(get_db), 
     the marks were given, which is the quickest way to tune chunking, the rubric and RAG_MIN_SCORE."""
     exam = get_exam(db, exam_id, user)
     question = next((q for q in exam.questions if q.number == body.question_number), None)
-    if question is None or question.type != "Descriptive":
-        raise HTTPException(404, "That question does not exist or is not descriptive.")
+    from app.services.processing import uses_concept_grader
+    if question is None or not uses_concept_grader(question):
+        raise HTTPException(404, "That question does not exist or is not graded by meaning (descriptive / sentence answer).")
     payload = grader.question_payload(question)
+    embedder, hits = None, []
     try:
-        index = KnowledgeIndex.load(db, exam.id, get_embedder())
+        embedder = get_embedder()
+        index = KnowledgeIndex.load(db, exam.id, embedder)
         hits = index.search_many(grader.retrieval_queries(payload), settings.RAG_TOP_K) if index else []
     except (RagError, EmbeddingError) as exc:
-        raise HTTPException(502, str(exc))
-    result = grader.evaluate(payload, body.answer_text, hits)
+        if not payload["model_answer"].strip():
+            raise HTTPException(502, str(exc))
+    result = grader.evaluate(payload, body.answer_text, hits, embedder=embedder)
     return {**result, "retrieved": [{"chunk_id": h.chunk_id, "source": h.source, "page": h.page,
                                      "score": round(h.vector_score, 3), "text": h.text[:400]} for h in hits]}

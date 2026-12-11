@@ -59,7 +59,7 @@ def run(db, exam, rows: list[dict], k: int, embedder, chat=None) -> dict:
             continue
         payload = grader.question_payload(q)
         hits = index.search_many(grader.retrieval_queries(payload), k) if index else []
-        out = grader.evaluate(payload, row["answer_text"], hits, chat)
+        out = grader.evaluate(payload, row["answer_text"], hits, chat, embedder=embedder)
         scored.append({"teacher": float(row["teacher_marks"]), "ai": out["marks"], "max": payload["marks"],
                        "needs_review": out["needs_review"]})
     return {"k": k, "summary": summarize(scored), "rows": scored}

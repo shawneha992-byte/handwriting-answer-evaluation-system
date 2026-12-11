@@ -57,6 +57,18 @@ class Settings:
     RAG_TOP_K = int(os.getenv("RAG_TOP_K", "6"))
     RAG_MIN_SCORE = float(os.getenv("RAG_MIN_SCORE", "0.35"))  # best cosine below this = weak match; tune on your own data
     RAG_MARK_STEP = float(os.getenv("RAG_MARK_STEP", "0.25"))
+    # Concept matching thresholds (cosine / word-overlap). Strong = idea counted as covered; low = borderline, the AI
+    # check decides. Tune RAG_SEM_* to your embedding model if borderline answers are too strict or too generous.
+    # Marking flow: key -> reference material -> AI examiner judging from the question itself.
+    AI_JUDGE = os.getenv("AI_JUDGE", "true").lower() in {"1", "true", "yes", "on"}
+    AI_JUDGE_BATCH = int(os.getenv("AI_JUDGE_BATCH", "6"))                      # answers judged per AI call
+    # When the AI says "correct" for a one-value answer (option, true/false, number, date, matching) that contradicts the
+    # teacher's key, the sheet is shown to the teacher. Set to false to let the AI decide on its own.
+    AI_JUDGE_FLAG_OVERRIDES = os.getenv("AI_JUDGE_FLAG_OVERRIDES", "true").lower() in {"1", "true", "yes", "on"}
+    RAG_SEM_HIGH = float(os.getenv("RAG_SEM_HIGH", "0.75"))
+    RAG_SEM_LOW = float(os.getenv("RAG_SEM_LOW", "0.58"))
+    RAG_LEX_HIGH = float(os.getenv("RAG_LEX_HIGH", "0.6"))
+    RAG_LEX_LOW = float(os.getenv("RAG_LEX_LOW", "0.25"))
     # nomic-embed-text returns 768 dimensions; PostgreSQL pgvector column uses this fixed dimension.
     RAG_EMBED_DIM = int(os.getenv("RAG_EMBED_DIM", "768"))
 

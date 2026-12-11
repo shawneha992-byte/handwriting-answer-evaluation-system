@@ -17,7 +17,7 @@ import json
 from app.rag import grader as rag_grader
 from app.rag.embeddings import get_embedder
 from app.rag.retrieve import KnowledgeIndex
-from app.services import llm_service, scoring
+from app.services import judge, llm_service, scoring
 
 MIME = {
     ".pdf": "application/pdf",
@@ -116,14 +116,30 @@ def _claim_submission(db, sub_id: int) -> bool:
     return changed == 1
 
 
-def _grade_descriptive(q, answer_text: str, index, index_error: str | None) -> dict:
+def uses_concept_grader(q) -> bool:
+    """Descriptive answers, and any text answer whose key is a whole sentence, are marked idea by idea.
+
+    An exact string match can never work for 'A noun is a word that names a person, place or thing', so those keys are
+    graded by meaning. One- or two-word keys keep the strict (but spelling-tolerant) text match."""
+    if q.type == "Descriptive":
+        return True
+    key = (q.model_answer or "").strip() or str(q.correct_answer or "").strip()
+    return q.type in {"ShortAnswer", "FillBlank"} and len(key.split()) >= 6
+
+
+def _grade_descriptive(q, answer_text: str, index, index_error: str | None, embedder=None) -> dict:
     """Retrieve evidence for one question and let the grader judge the transcribed answer."""
     payload = rag_grader.question_payload(q)
-    if index_error is not None:
+    hits = []
+    if index_error is not None and not payload["model_answer"].strip():
         return {"result": "unreadable", "marks": 0.0, "feedback": "", "citations": [], "retrieval_score": None,
                 "needs_review": True, "review_reason": index_error}
-    hits = index.search_many(rag_grader.retrieval_queries(payload), settings.RAG_TOP_K) if index else []
-    return rag_grader.evaluate(payload, answer_text, hits)
+    if index is not None:
+        try:
+            hits = index.search_many(rag_grader.retrieval_queries(payload), settings.RAG_TOP_K)
+        except Exception:
+            hits = []   # the model answer or rubric is enough to grade; reference material only adds evidence
+    return rag_grader.evaluate(payload, answer_text, hits, embedder=embedder)
 
 
 def process_submission(sub_id: int) -> None:
@@ -212,11 +228,16 @@ def process_submission(sub_id: int) -> None:
 
         reasons, review_items = [], []
         unreadable_found = False
-        rag_index, rag_error = None, None
-        if any(q.type == "Descriptive" for q in questions):
+        rag_index, rag_error, embedder = None, None, None
+        if any(uses_concept_grader(q) or q.type in judge.REFERENCE_TYPES for q in questions):
             try:
-                rag_index = KnowledgeIndex.load(db, exam.id, get_embedder())
-            except Exception as exc:  # no embedder / model mismatch: descriptive answers go to the teacher
+                embedder = get_embedder()
+            except Exception:
+                embedder = None   # grading still works from word matching and the AI check
+            try:
+                if embedder is not None:
+                    rag_index = KnowledgeIndex.load(db, exam.id, embedder)
+            except Exception as exc:  # reference material unusable: model answers still grade, otherwise teacher review
                 rag_error = str(exc)
         # Some vision models omit confidence despite returning a legible value.
         # Use a conservative default in that case; never invent a missing ID.
@@ -279,9 +300,9 @@ def process_submission(sub_id: int) -> None:
                 )
 
             extra = {}
-            if (q.type == "Descriptive" and given is not None and str(given).strip()
+            if (uses_concept_grader(q) and given is not None and str(given).strip()
                     and confidence >= settings.MIN_CONFIDENCE):
-                graded = _grade_descriptive(q, str(given), rag_index, rag_error)
+                graded = _grade_descriptive(q, str(given), rag_index, rag_error, embedder)
                 result, marks = graded["result"], graded["marks"]
                 extra = {
                     "feedback": graded["feedback"] or None,
@@ -313,6 +334,11 @@ def process_submission(sub_id: int) -> None:
                 )
             )
 
+        # Steps 2 and 3 of the marking flow for every answer the key did not accept: look in the reference material, then
+        # let an AI examiner judge it from the question. Written answers do this inside the grader already.
+        if settings.AI_JUDGE or rag_index is not None:
+            total += _second_look(questions, answer_rows, found, rag_index, exam.negative_marking, review_items, reasons)
+
         db.add_all(answer_rows)
         sub.total_score = max(0.0, total)
 
@@ -339,6 +365,64 @@ def process_submission(sub_id: int) -> None:
             db.rollback()
     finally:
         db.close()
+
+
+def _second_look(questions, answer_rows, found, rag_index, negative_marking, review_items, reasons) -> float:
+    """Re-examine answers the teacher's key marked wrong. Returns the change in the sheet's total marks.
+
+    1. REFERENCE: a short text answer that the uploaded books/notes state for this question is correct.
+    2. QUESTION:  anything still unresolved goes to an AI examiner in one batch, which judges it from the question itself
+                  (correct / partial / wrong). It can only raise a mark; an unclear or failed AI call leaves the key's verdict.
+    One-value answers (option, true/false, number, date, matching) that the AI accepts against the key are flagged for the
+    teacher, because the key is normally authoritative for them (AI_JUDGE_FLAG_OVERRIDES)."""
+    by_number = {q.number: q for q in questions}
+    rows = {a.question_number: a for a in answer_rows}
+    step = float(settings.RAG_MARK_STEP)
+    delta, pending = 0.0, []
+    for number, ans in rows.items():
+        q = by_number.get(number)
+        given = (ans.student_answer or "").strip()
+        if q is None or ans.result != "wrong" or not given or (ans.confidence or 0) < settings.MIN_CONFIDENCE \
+                or q.type == "Descriptive" or uses_concept_grader(q):
+            continue
+        hits = []
+        if rag_index is not None and q.type in judge.REFERENCE_TYPES:
+            try:
+                hits = rag_index.search_many([f"{q.text} {given}"], settings.RAG_TOP_K)
+            except Exception:
+                hits = []
+            sentence = judge.reference_supports(given, q.text, hits)
+            if sentence:
+                delta += float(q.marks) - ans.marks
+                ans.result, ans.marks = "correct", float(q.marks)
+                ans.feedback = f'Not in the answer key, but the reference material says: "{sentence}"'
+                continue
+        if settings.AI_JUDGE:
+            pending.append({"n": number, "type": q.type, "max": float(q.marks), "question": (q.text or "")[:600],
+                            "key": (q.correct_answer or "")[:300], "student": given[:600],
+                            "context": [h.text[:300] for h in hits[:2]]})
+    if not pending:
+        return delta
+    try:
+        verdicts = judge.judge_batch(pending, rag_grader._default_chat)
+    except Exception:
+        return delta
+    for number, d in verdicts.items():
+        q, ans = by_number[number], rows[number]
+        if d["verdict"] == "wrong":
+            ans.feedback = f"Checked against the key, the reference and the question: wrong. {d['reason']}".strip()
+            continue
+        new_marks = judge.marks_for(d, float(q.marks), step)
+        if new_marks <= 0:
+            continue
+        delta += new_marks - ans.marks
+        ans.result, ans.marks = d["verdict"], new_marks
+        ans.feedback = f"Not matching the key; the AI examiner judged it {d['verdict']} from the question. {d['reason']}".strip()
+        if q.type in judge.CLOSED_TYPES and settings.AI_JUDGE_FLAG_OVERRIDES:
+            ans.needs_review = True
+            review_items.append(f"Q{number}")
+            reasons.append(f"Q{number} accepted by the AI against the key - please confirm")
+    return delta
 
 
 def run_batch(ids: list[int]) -> None:
